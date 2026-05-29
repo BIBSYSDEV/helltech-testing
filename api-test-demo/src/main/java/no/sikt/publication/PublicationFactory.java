@@ -1,0 +1,148 @@
+package no.sikt.publication;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import static java.util.Objects.isNull;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import io.restassured.path.json.JsonPath;
+import io.restassured.response.Response;
+import static no.sikt.CurrentTimeConstants.CURRENT_DAY;
+import static no.sikt.CurrentTimeConstants.CURRENT_MONTH;
+import static no.sikt.CurrentTimeConstants.CURRENT_YEAR;
+import static no.sikt.Requests.givenAuthenticatedFormRequestAsUser;
+import static no.sikt.Requests.givenAuthenticatedJsonRequestAsUser;
+import no.sikt.User;
+import static no.sikt.publication.PublicationFields.CONTEXT_FIELD;
+import static no.sikt.publication.PublicationFields.ENTITY_DESCRIPTION_FIELD;
+import static no.sikt.publication.PublicationFields.IDENTIFIER_FIELD;
+import static no.sikt.publication.PublicationPaths.publicationPath;
+import static no.sikt.publication.PublicationPaths.publishPublicationPath;
+
+public class PublicationFactory {
+
+  private JsonPath loadJsonResource(String resourcePath) {
+    var resourceStream = PublicationFactory.class.getResourceAsStream(resourcePath);
+    if (isNull(resourceStream)) {
+      throw new IllegalArgumentException("Resource not found on classpath: " + resourcePath);
+    }
+    return new JsonPath(resourceStream);
+  }
+
+  public Response createDraftPublication(User user) {
+    return givenAuthenticatedFormRequestAsUser(user)
+        .post(PublicationPaths.createPublicationPath())
+        .then()
+        .statusCode(201)
+        .extract()
+        .response();
+  }
+
+  public Response updatePublication(User user, Map<String, Object> payload) {
+    return givenAuthenticatedJsonRequestAsUser(user)
+        .body(payload)
+        .put(publicationPath(payload.get(IDENTIFIER_FIELD).toString()))
+        .then()
+        .statusCode(200)
+        .extract()
+        .response();
+  }
+
+  public String createPublishedPublication(
+      User user, String title, Category category, List<User> contributorList, User curator) {
+
+    var createResponse = createDraftPublication(user);
+
+    var identifier = createResponse.body().jsonPath().getString(IDENTIFIER_FIELD);
+    Map<String, Object> responseBody = createResponse.body().jsonPath().getMap("");
+    responseBody.remove(CONTEXT_FIELD);
+
+    var entityDescription = createEntityDescription(title, category, contributorList);
+    responseBody.put(ENTITY_DESCRIPTION_FIELD, entityDescription);
+
+    updatePublication(user, responseBody);
+
+    publish(curator, identifier);
+
+    return createResponse.jsonPath().get(IDENTIFIER_FIELD);
+  }
+
+  public Map<String, Object> createEntityDescription(
+      String title, Category category, List<User> contributorList) {
+
+    var entityDescriptionJsonPath = loadJsonResource("/metadata/EntityDescription.json");
+
+    Map<String, Object> entityDescription =
+        entityDescriptionJsonPath.getMap(ENTITY_DESCRIPTION_FIELD);
+    entityDescription.put("mainTitle", title);
+
+    Map<String, Object> publicationDate =
+        entityDescriptionJsonPath.getMap("entityDescription.publicationDate");
+    publicationDate.put("day", CURRENT_DAY);
+    publicationDate.put("month", CURRENT_MONTH);
+    publicationDate.put("year", CURRENT_YEAR);
+    entityDescription.put("publicationDate", publicationDate);
+
+    Map<String, Object> reference = createReference(category);
+    entityDescription.put("reference", reference);
+    List<Map<String, Object>> contributors = createContributors(contributorList);
+    entityDescription.put("contributors", contributors);
+
+    return entityDescription;
+  }
+
+  public Map<String, Object> createReference(Category category) {
+
+    var referenceJsonPath = loadJsonResource("/metadata/" + category.getValue() + "Reference.json");
+    Map<String, Object> publicationContext =
+        referenceJsonPath.getMap("reference.publicationContext");
+    publicationContext.put("id", publicationContext.get("id") + "/" + CURRENT_YEAR);
+
+    Map<String, Object> reference = referenceJsonPath.getMap("reference");
+    reference.put("publicationContext", publicationContext);
+
+    return reference;
+  }
+
+  public void publish(User curator, String identifier) {
+    givenAuthenticatedJsonRequestAsUser(curator.userId())
+        .post(publishPublicationPath(identifier))
+        .then()
+        .statusCode(202);
+  }
+
+  public List<Map<String, Object>> createContributors(List<User> users) {
+
+    List<Map<String, Object>> contributors = new ArrayList<>();
+    final var sequence = new AtomicInteger(1);
+    users.forEach(
+        user -> {
+          var contributorJsonPath = loadJsonResource("/metadata/Contributor.json");
+          Map<String, Object> contributor = contributorJsonPath.getMap("");
+          contributor.put("sequence", String.valueOf(sequence.getAndIncrement()));
+          Map<String, Object> identity = new HashMap<>();
+          identity.put("type", "Identity");
+          identity.put("id", user.cristinId());
+          identity.put("verificationStatus", "Verified");
+          identity.put("name", user.name());
+          contributor.put("identity", identity);
+
+          List<Map<String, Object>> affiliations = new ArrayList<>();
+          user.affiliations()
+              .forEach(
+                  userAffiliation -> {
+                    Map<String, Object> affiliation = new HashMap<>();
+                    affiliation.put("type", "Organization");
+                    affiliation.put("id", userAffiliation);
+                    affiliations.add(affiliation);
+                    contributor.put("affiliations", affiliations);
+                  });
+
+          contributors.add(contributor);
+        });
+
+    return contributors;
+  }
+}
